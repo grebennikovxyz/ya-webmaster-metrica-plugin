@@ -42,8 +42,9 @@ def package():
         out.writestr("mcp.json", json.dumps(config, indent=2))
         out.write(dist_wheel, "wheels/" + WHEEL)
         out.write(ROOT / "LICENSE", "LICENSE")
+        out.write(ROOT / "connect.cmd", "connect.cmd")
     with ZipFile(archive) as check:
-        assert check.testzip() is None and len(check.namelist()) == 8
+        assert check.testzip() is None and len(check.namelist()) == 9
     bundle = DIST / f"ya-webmaster-{VERSION}-clawhub.tgz"
     with tarfile.open(bundle, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
         metadata = json.dumps(
