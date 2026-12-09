@@ -1,11 +1,14 @@
 """Read only public site pages, pinning the validated IP for each hop."""
 
+import gzip
 import http.client
+import io
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import zlib
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 import certifi
@@ -34,6 +37,27 @@ FIELDS = (
 CONTACT = re.compile(
     r"контакт|contact|как добраться|о компании|about[- ]?us", re.IGNORECASE
 )
+
+
+def html_body(response):
+    wire = response.read(MAX_BYTES + 1)
+    if len(wire) > MAX_BYTES:
+        raise ValueError("Page exceeds 2 MB")
+    encoding = response.getheader("Content-Encoding", "").strip().lower()
+    if encoding in ("gzip", "x-gzip") or (
+        encoding in ("", "identity") and wire.startswith(b"\x1f\x8b")
+    ):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(wire)) as stream:
+                data = stream.read(MAX_BYTES + 1)
+        except (OSError, EOFError, zlib.error):
+            raise ValueError("Incomplete gzip page") from None
+        if len(data) > MAX_BYTES:
+            raise ValueError("Page exceeds 2 MB after decompression")
+        return data
+    if encoding not in ("", "identity"):
+        raise ValueError("Unsupported page compression")
+    return wire
 
 
 def public_page(url, allowed=None):
@@ -68,7 +92,11 @@ def public_page(url, allowed=None):
             connection.request(
                 "GET",
                 path + ("?" + query if query else ""),
-                headers={"User-Agent": "Ya-Webmaster/0.1", "Accept": "text/html"},
+                headers={
+                    "User-Agent": "Ya-Webmaster/0.1",
+                    "Accept": "text/html",
+                    "Accept-Encoding": "gzip",
+                },
             )
             res = connection.getresponse()
             if res.status in (301, 302, 303, 307, 308) and res.getheader("Location"):
@@ -79,9 +107,7 @@ def public_page(url, allowed=None):
                 or "html" not in res.getheader("Content-Type", "").lower()
             ):
                 raise ValueError(f"Expected an HTML page, HTTP {res.status}")
-            data = res.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                raise ValueError("Page exceeds 2 MB")
+            data = html_body(res)
             return urlunsplit((u.scheme, u.netloc, u.path or "/", "", "")), data
         finally:
             connection.close()

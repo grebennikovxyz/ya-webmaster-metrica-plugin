@@ -8,6 +8,7 @@ import httpx
 import keyring
 from keyring.errors import NoKeyringError
 
+KEYRING = "grebennikov-site-desk"
 SERVICES = {
     "webmaster": "SITE_DESK_WEBMASTER_TOKEN",
     "metrica": "SITE_DESK_METRICA_TOKEN",
@@ -23,7 +24,7 @@ def credential(service, required=True):
     value = os.environ.get(SERVICES[service])
     if not value:
         try:
-            value = keyring.get_password("grebennikov-site-desk", service)
+            value = keyring.get_password(KEYRING, service)
         except NoKeyringError:
             pass
     if required and not value:
@@ -31,12 +32,16 @@ def credential(service, required=True):
     return value
 
 
-def request(method, url, *, token=None, params=None, body=None, allow_text=False):
+def request(
+    method, url, *, token=None, api_key=None, params=None, body=None, allow_text=False
+):
     headers = {
         "User-Agent": "Ya-Webmaster/0.1 (+https://github.com/grebennikovxyz/ya-webmaster-metrica-plugin)"
     }
     if token:
         headers["Authorization"] = "OAuth " + token
+    elif api_key:
+        headers["Authorization"] = "Api-Key " + api_key
     try:
         response = httpx.request(
             method,
@@ -46,8 +51,13 @@ def request(method, url, *, token=None, params=None, body=None, allow_text=False
             headers=headers,
             timeout=25,
             follow_redirects=False,
+            trust_env=not (token or api_key),
         )
     except httpx.RequestError:
+        if api_key:
+            raise ValueError(
+                "Связь с Yandex Search API прервана. Запрос не повторялся автоматически."
+            ) from None
         raise ValueError(
             f"{urlsplit(url).hostname}: connection interrupted. Check remote state before retrying a write."
         ) from None

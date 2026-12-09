@@ -9,7 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import analytics, intake, maps, search, watch
+from . import analytics, intake, maps, search, search_api, watch
 from .access import SERVICES, credential, website, wm
 from .maps import Place
 from .state import state_dir
@@ -35,14 +35,46 @@ Section = Literal[
 ]
 
 
+from .plugin_catalog import catalog
+
+catalog.register(mcp)
+from .connect_browser import begin_plugin_connection, session as browser_session
+
+mcp.tool()(begin_plugin_connection)
+mcp.tool()(browser_session.finish_plugin_connection)
+
+
 @mcp.tool(annotations=read)
 def connection_status() -> dict:
-    """Show configured local services. Credentials are entered outside chat with ya-webmaster connect."""
+    """Show configured services. Open the local sign-in wizard with ya-webmaster connect."""
+    cloud = search_api.configured()
     return {
-        "configured": {s: bool(credential(s, False)) for s in SERVICES},
-        "configure": "ya-webmaster connect SERVICE",
+        "configured": {
+            **{s: bool(credential(s, False)) for s in SERVICES},
+            "wordstat": cloud,
+            "search_api": cloud,
+        },
+        "configure": "ya-webmaster connect",
+        **catalog.notice_fields(),
+        "guide": catalog.guide,
+        "next_tool": "begin_plugin_connection",
+        "search_api_billing": {
+            "notice": search_api.BILLING,
+            "pricing": search_api.PRICING,
+            "configure": "ya-webmaster connect search-api",
+        },
         "business": "https://business.yandex.ru/companies/",
     }
+
+
+for report in (
+    search_api.wordstat_top,
+    search_api.wordstat_dynamics,
+    search_api.wordstat_regions,
+    search_api.wordstat_region_tree,
+    search_api.yandex_web_search,
+):
+    mcp.tool(annotations=read)(report)
 
 
 @mcp.tool(annotations=read)

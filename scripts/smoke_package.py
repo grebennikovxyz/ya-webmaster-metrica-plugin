@@ -42,6 +42,8 @@ async def smoke(config, root, state_dir):
             "metrica_ensure_counter",
             "organization_draft",
             "watch_check",
+            "yandex_web_search",
+            "wordstat_top",
         } <= names
         result = await client.call_tool(
             "entrance_map",
