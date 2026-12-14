@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import io
 import json
 import os
 import sys
@@ -13,6 +14,11 @@ from .state import transaction
 
 
 def main():
+    # Redirected Windows streams can use a legacy code page without Cyrillic.
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="ya-webmaster")
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("serve", help="Start the MCP stdio server")

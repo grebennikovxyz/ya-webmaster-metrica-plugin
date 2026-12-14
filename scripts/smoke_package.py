@@ -97,13 +97,18 @@ if __name__ == "__main__":
                     cwd=root,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    env={**os.environ, "UV_TOOL_DIR": str(root / "uv-tools")},
+                    env={
+                        **os.environ,
+                        "UV_TOOL_DIR": str(root / "uv-tools"),
+                        "PYTHONIOENCODING": "cp1252",
+                    },
                     timeout=120,
                     check=True,
                 )
                 assert (
                     b"--desktop" in help_result.stdout
                     and b"--terminal" in help_result.stdout
+                    and "Локальное окно" in help_result.stdout.decode("utf-8")
                 )
         else:
             config = source
