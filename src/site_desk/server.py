@@ -9,9 +9,19 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import analytics, intake, maps, search, search_api, watch
+from . import (
+    analytics,
+    connect_browser,
+    intake,
+    maps,
+    performance,
+    search,
+    search_api,
+    watch,
+)
 from .access import SERVICES, credential, website, wm
 from .maps import Place
+from .plugin_catalog import catalog
 from .state import state_dir
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -35,13 +45,25 @@ Section = Literal[
 ]
 
 
-from .plugin_catalog import catalog
-
 catalog.register(mcp)
-from .connect_browser import begin_plugin_connection, session as browser_session
 
-mcp.tool()(begin_plugin_connection)
-mcp.tool()(browser_session.finish_plugin_connection)
+
+@mcp.tool()
+def begin_plugin_connection(
+    service: connect_browser.Service,
+    account: str = "",
+    client_id: str = "",
+    manage: bool = False,
+    folder_id: str = "",
+    enable_paid: bool = False,
+) -> dict:
+    """Offer a verified personal form or local setup. Never pass credentials here."""
+    return connect_browser.begin_plugin_connection(
+        service, account, client_id, manage, folder_id, enable_paid, verify_form=True
+    )
+
+
+mcp.tool()(connect_browser.session.finish_plugin_connection)
 
 
 @mcp.tool(annotations=read)
@@ -54,14 +76,14 @@ def connection_status() -> dict:
             "wordstat": cloud,
             "search_api": cloud,
         },
-        "configure": "ya-webmaster connect",
+        "configure": "ya-webmaster connect --desktop",
         **catalog.notice_fields(),
         "guide": catalog.guide,
         "next_tool": "begin_plugin_connection",
         "search_api_billing": {
             "notice": search_api.BILLING,
             "pricing": search_api.PRICING,
-            "configure": "ya-webmaster connect search-api",
+            "configure": "ya-webmaster connect search-api --desktop",
         },
         "business": "https://business.yandex.ru/companies/",
     }
@@ -75,6 +97,8 @@ for report in (
     search_api.yandex_web_search,
 ):
     mcp.tool(annotations=read)(report)
+
+mcp.tool(annotations=write)(search_api.search_visibility)
 
 
 @mcp.tool(annotations=read)
@@ -140,6 +164,39 @@ def webmaster_inspect(host_id: str, section: Section, limit: int = 30) -> dict:
     return search.site_read(host_id, section, limit)
 
 
+WebmasterDevice = Literal["ALL", "DESKTOP", "MOBILE", "TABLET", "MOBILE_AND_TABLET"]
+
+
+@mcp.tool(annotations=read)
+def webmaster_history(
+    host_id: str, start: str, end: str, device: WebmasterDevice = "ALL"
+) -> dict:
+    """Сводная история сайта за даты YYYY-MM-DD. Показы, клики, средние позиции показа и клика."""
+    return search.history(host_id, start, end, device)
+
+
+@mcp.tool(annotations=read)
+def webmaster_monitor(
+    host_id: str,
+    group_by: Literal["QUERY", "URL"] = "QUERY",
+    device: WebmasterDevice = "ALL",
+    region_ids: list[ID] | None = None,
+    page_url: str | None = None,
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """Мониторинг запросов или страниц за доступные две недели. Продолжайте по next_offset."""
+    return search.monitor(
+        host_id,
+        group_by,
+        device=device,
+        region_ids=region_ids,
+        page_url=page_url,
+        offset=offset,
+        limit=limit,
+    )
+
+
 @mcp.tool(annotations=write)
 def webmaster_verify(
     host_id: str, method: Literal["DNS", "HTML_FILE", "META_TAG"]
@@ -176,7 +233,7 @@ def metrica_counters(offset: int = 1, limit: int = 100) -> dict:
 def metrica_ensure_counter(
     site_url: str, name: str, timezone: str = "Europe/Moscow", autogoals: bool = False
 ) -> dict:
-    """Find existing counters on this domain or create a counter with the selected auto-goal setting."""
+    """Check site_audit first. Match the primary domain and mirrors. Stop on incomplete bindings or multiple matches."""
     return analytics.ensure_counter(site_url, name, timezone, autogoals)
 
 
@@ -284,11 +341,45 @@ def metrica_report(
     counter_id: ID,
     start: str,
     end: str,
-    dimension: Literal["sources", "utm", "landing", "days"] = "sources",
+    dimension: Literal["sources", "utm", "landing", "landing_url", "days"] = "sources",
     goal_id: ID | None = None,
+    offset: int = 1,
+    limit: int = 100,
+    goal_ids: list[ID] | None = None,
+    landing_domain: str | None = None,
+    yandex_organic: bool = False,
+    device: Literal["desktop", "mobile", "tablet", "tv"] | None = None,
 ) -> dict:
-    """Read aggregated visits, users, bounce rate and optionally conversions for an ISO date range."""
-    return analytics.report(counter_id, start, end, dimension, goal_id)
+    """Метрика за период. Выберите домен без протокола, сегмент, до пяти целей. Продолжайте по next_offset."""
+    return analytics.report(
+        counter_id,
+        start,
+        end,
+        dimension,
+        goal_id,
+        offset=offset,
+        limit=limit,
+        goal_ids=goal_ids,
+        landing_domain=landing_domain,
+        yandex_organic=yandex_organic,
+        device=device,
+    )
+
+
+@mcp.tool(annotations=read)
+def seo_pages(
+    site_url: str,
+    counter_id: ID,
+    start: str,
+    end: str,
+    goal_ids: list[ID] | None = None,
+    device: Literal["desktop", "mobile", "tablet"] | None = None,
+    compare_previous: bool = False,
+) -> dict:
+    """Показы и клики Вебмастера рядом с органическими визитами и целями Метрики по URL. До 14 дней или 7+7. Без Wordstat и Search API."""
+    return performance.pages(
+        site_url, counter_id, start, end, goal_ids, device, compare_previous
+    )
 
 
 @mcp.tool(annotations=read)

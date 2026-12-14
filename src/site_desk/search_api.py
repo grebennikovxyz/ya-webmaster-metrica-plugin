@@ -3,8 +3,12 @@
 import base64
 import binascii
 import calendar
+import hashlib
 import json
 import re
+import secrets
+import time
+from collections import Counter
 from datetime import date
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -15,10 +19,16 @@ from keyring.errors import NoKeyringError
 from pydantic import Field, StringConstraints
 
 from .access import KEYRING, domain, request
+from .state import transaction
 
 PRICING = "https://aistudio.yandex.ru/ru/docs/search-api/pricing"
 DOCS = "https://aistudio.yandex.ru/ru/docs/search-api/operations/wordstat-gettop"
-BILLING = "Wordstat API и веб-поиск Яндекса — платные сервисы. Перед включением пополните платёжный счёт в Яндекс Cloud. Каждый запрос статистики или поисковой выдачи оплачивается по тарифу Яндекса."
+BILLING = (
+    "Wordstat API и веб-поиск Яндекса платные. Перед включением пополните "
+    "платёжный счёт в Яндекс Cloud. Запросы статистики и поисковой выдачи "
+    "оплачиваются по тарифу Яндекса. У обоих сервисов общее подключение."
+)
+BILLING_NOTICE = f"{BILLING}\nТариф Яндекса — {PRICING}"
 ENDPOINT = "https://searchapi.api.cloud.yandex.net/v2/"
 SLOT = "search-api"
 
@@ -35,10 +45,19 @@ class SearchAPIError(ValueError):
     """Safe to display to the user."""
 
 
-def check_connection(folder_id, api_key):
-    folder_id, api_key = folder_id.strip(), api_key.strip()
+class SearchAPIConflict(SearchAPIError):
+    """A different form saved or disconnected the shared credential."""
+
+
+def validate_folder(folder_id):
+    folder_id = folder_id.strip()
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,50}", folder_id):
         raise SearchAPIError("Введите идентификатор каталога Яндекс Cloud (Folder ID).")
+    return folder_id
+
+
+def check_connection(folder_id, api_key):
+    folder_id, api_key = validate_folder(folder_id), api_key.strip()
     if not re.fullmatch(r"[!-~]+", api_key):
         raise SearchAPIError("Введите API-ключ сервисного аккаунта без пробелов.")
     try:
@@ -48,9 +67,9 @@ def check_connection(folder_id, api_key):
             api_key=api_key,
             body={"folderId": folder_id},
         )
-    except ValueError as exc:
+    except ValueError:
         raise SearchAPIError(
-            f"Не удалось проверить доступ. Проверьте соединение, Folder ID, ключ и роль сервисного аккаунта. {exc}"
+            "Не удалось проверить доступ. Проверьте соединение, Folder ID, ключ и роль сервисного аккаунта."
         ) from None
     if not isinstance(result, dict) or not result.get("regions"):
         raise SearchAPIError(
@@ -59,9 +78,41 @@ def check_connection(folder_id, api_key):
     return folder_id, api_key
 
 
-def save_connection(folder_id, api_key):
-    # Store both parts as a single credential so replacement and disconnect are atomic.
-    keyring.set_password(KEYRING, SLOT, json.dumps([folder_id, api_key]))
+def _revision(db):
+    # Only an opaque version lives in SQLite. Recreating the DB invalidates older forms.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS search_api_revision "
+        "(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL)"
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO search_api_revision VALUES (1, ?)",
+        (secrets.token_hex(16),),
+    )
+    row = db.execute("SELECT revision FROM search_api_revision WHERE id=1").fetchone()
+    return row[0]
+
+
+def connection_revision():
+    with transaction() as db:
+        return _revision(db)
+
+
+def invalidate_forms(db, *, expected=None):
+    """Call inside the same transaction as a save or a disconnect, even for an empty slot."""
+    current = _revision(db)
+    if expected is not None and current != expected:
+        raise SearchAPIConflict(
+            "Подключение Поиска и Вордстата изменилось в другом окне. Откройте новую форму."
+        )
+    db.execute(
+        "UPDATE search_api_revision SET revision=? WHERE id=1", (secrets.token_hex(16),)
+    )
+
+
+def save_connection(folder_id, api_key, *, expected=None):
+    with transaction() as db:
+        invalidate_forms(db, expected=expected)
+        keyring.set_password(KEYRING, SLOT, json.dumps([folder_id, api_key]))
 
 
 def _saved_connection():
@@ -75,11 +126,17 @@ def configured():
     return bool(_saved_connection())
 
 
-def _report(method, **fields):
-    saved = _saved_connection()
+def _report(method, *, expected_revision=None, **fields):
+    if expected_revision is None:
+        saved = _saved_connection()
+    else:
+        with transaction() as db:
+            if expected_revision != _revision(db):
+                raise SearchAPIConflict("Подключение изменилось, проверка остановлена.")
+            saved = _saved_connection()
     if not saved:
         raise SearchAPIError(
-            f"{BILLING} {PRICING} Откройте ya-webmaster connect search-api."
+            f"{BILLING_NOTICE}\nОткройте ya-webmaster connect search-api."
         )
     folder, key = json.loads(saved)
     body = {name: value for name, value in fields.items() if value is not None}
@@ -159,6 +216,10 @@ def yandex_web_search(
     within_site: bool = False,
 ) -> dict:
     """Один платный запрос в русскую выдачу. site_url отмечает позиции домена и поддоменов. within_site ограничивает поиск этим сайтом. Для Москвы region=213."""
+    return _web_search(query, site_url, region, limit, within_site)
+
+
+def _web_search(query, site_url, region, limit, within_site, expected_revision=None):
     host = domain(site_url) if site_url is not None else None
     if within_site and not host:
         raise ValueError("Укажите site_url для поиска по сайту.")
@@ -169,6 +230,7 @@ def yandex_web_search(
         )
     data = _report(
         "web/search",
+        expected_revision=expected_revision,
         query={"searchType": "SEARCH_TYPE_RU", "queryText": text, "page": "0"},
         region=str(region) if region else None,
         groupSpec={
@@ -238,4 +300,104 @@ def yandex_web_search(
         "site": host,
         "site_positions": [r["position"] for r in results if r["matches_site"]],
         "results": results,
+    }
+
+
+def search_visibility(
+    site_url: str,
+    queries: Annotated[list[Phrase], Field(min_length=1, max_length=20)],
+    region: Annotated[int, Field(gt=0)],
+    limit: Annotated[int, Field(ge=1, le=100)] = 10,
+    plan_id: str = "",
+    max_paid_requests: Annotated[int, Field(ge=0, le=20)] = 0,
+) -> dict:
+    """Сначала получите бесплатный план без plan_id. Покажите владельцу фразы, тариф и число запросов. Только по явному согласию повторите с plan_id и одобренным лимитом платных запросов."""
+    host = domain(site_url)
+    phrases = list(dict.fromkeys(queries))
+    plan = {
+        "site": host,
+        "region": region,
+        "limit": limit,
+        "phrases": phrases,
+        "planned_requests": len(phrases),
+        "billing": BILLING_NOTICE,
+    }
+    # Store no phrases or credentials. Consume once before the first billable request.
+    with transaction() as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS visibility_plans (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)"
+        )
+        now = int(time.time())
+        db.execute("DELETE FROM visibility_plans WHERE expires<=?", (now,))
+        revision = _revision(db)
+        ticket = plan_id or secrets.token_hex(16)
+        digest = hashlib.sha256(
+            json.dumps([ticket, revision, plan], sort_keys=True).encode()
+        ).hexdigest()
+        if not plan_id:
+            db.execute("INSERT INTO visibility_plans VALUES (?,?)", (digest, now + 600))
+            return {
+                **plan,
+                "status": "preview",
+                "plan_id": ticket,
+                "expires_in_seconds": 600,
+                "attempted": 0,
+            }
+        if max_paid_requests < len(phrases):
+            raise SearchAPIError("Указанный лимит ниже числа запросов в плане.")
+        if (
+            db.execute(
+                "DELETE FROM visibility_plans WHERE digest=?", (digest,)
+            ).rowcount
+            != 1
+        ):
+            raise SearchAPIError(
+                "План изменён, использован или истёк. Запросите новый план."
+            )
+        if not configured():
+            raise SearchAPIError(
+                f"{BILLING_NOTICE} Подключите Search API и заново проверьте план."
+            )
+
+    attempts = 0
+    results = []
+    competitors = Counter()
+    status = "complete"
+    for phrase in phrases:
+        try:
+            report = _web_search(phrase, site_url, region, limit, False, revision)
+        except SearchAPIConflict:
+            status = "connection_changed"
+            break
+        except ValueError:
+            # The provider might have processed the request. Never retry automatically.
+            attempts += 1
+            status = "uncertain"
+            break
+        attempts += 1
+        rivals = {
+            urlsplit(item["url"]).hostname.encode("idna").decode().lower()
+            for item in report["results"]
+            if not item["matches_site"]
+        }
+        competitors.update(rivals)
+        results.append(
+            {
+                "query": phrase,
+                "site_positions": report["site_positions"],
+                "results_checked": len(report["results"]),
+            }
+        )
+    return {
+        **plan,
+        "status": status,
+        "attempted": attempts,
+        "unattempted": len(phrases) - attempts,
+        "queries": results,
+        "competitors": [
+            {"domain": name, "queries": count}
+            for name, count in sorted(
+                competitors.items(), key=lambda pair: (-pair[1], pair[0])
+            )
+        ],
     }

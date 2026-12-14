@@ -27,6 +27,7 @@ FIELDS = (
     "openingHours",
     "openingHoursSpecification",
     "geo",
+    "entrance",
     "url",
     "sameAs",
     "logo",
@@ -37,12 +38,43 @@ FIELDS = (
 CONTACT = re.compile(
     r"контакт|contact|как добраться|о компании|about[- ]?us", re.IGNORECASE
 )
+# Skip comments and string literals before looking for a literal ym() call.
+# Static script text cannot establish whether the browser ran it.
+SCRIPT_TOKEN = re.compile(
+    r"""//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)
+    | "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*' | \x60(?:\\.|[^\x60\\])*\x60
+    | (?<![\w$.])(?:window\.)?ym\s*\(\s*
+      (?P<quote>['"]?)(?P<id>[1-9][0-9]{2,11})(?P=quote)\s*(?=[,)])
+      (?:,\s*(?P<init>'init'|"init")\s*(?=[,)]))?
+    """,
+    re.VERBOSE,
+)
+PIXEL = re.compile(
+    r"(?:https?:)?//mc\.yandex\.(?:ru|com)/watch/([1-9][0-9]{2,11})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+class IncompletePage(ValueError):
+    """The response cannot be used to replace a complete snapshot."""
 
 
 def html_body(response):
-    wire = response.read(MAX_BYTES + 1)
+    try:
+        wire = response.read(MAX_BYTES + 1)
+    except http.client.IncompleteRead:
+        raise IncompletePage("Incomplete HTTP body") from None
     if len(wire) > MAX_BYTES:
         raise ValueError("Page exceeds 2 MB")
+    # A bounded HTTPResponse.read() can return a short body without raising.
+    # Chunked responses are framed by the HTTP client, not by Content-Length.
+    if not response.getheader("Transfer-Encoding", ""):
+        declared = response.getheader("Content-Length")
+        if declared and (
+            not re.fullmatch(r"[0-9]{1,20}", declared.strip())
+            or int(declared) != len(wire)
+        ):
+            raise IncompletePage("Invalid or incomplete HTTP body")
     encoding = response.getheader("Content-Encoding", "").strip().lower()
     if encoding in ("gzip", "x-gzip") or (
         encoding in ("", "identity") and wire.startswith(b"\x1f\x8b")
@@ -51,7 +83,7 @@ def html_body(response):
             with gzip.GzipFile(fileobj=io.BytesIO(wire)) as stream:
                 data = stream.read(MAX_BYTES + 1)
         except (OSError, EOFError, zlib.error):
-            raise ValueError("Incomplete gzip page") from None
+            raise IncompletePage("Incomplete gzip page") from None
         if len(data) > MAX_BYTES:
             raise ValueError("Page exceeds 2 MB after decompression")
         return data
@@ -125,8 +157,64 @@ def nodes(value):
                 yield from nodes(item)
 
 
+def counter_evidence(soup):
+    initialized, mentions, pixels = set(), set(), set()
+    for script in soup.select("script:not([src]):not(noscript script)"):
+        kind = script.get("type", "").split(";", 1)[0].strip().lower()
+        if kind not in (
+            "",
+            "module",
+            "application/javascript",
+            "text/javascript",
+            "application/ecmascript",
+            "text/ecmascript",
+        ):
+            continue
+        for token in SCRIPT_TOKEN.finditer(script.string or ""):
+            if token["id"]:
+                (initialized if token["init"] else mentions).add(token["id"])
+    for img in soup.select("img[src]"):
+        if match := PIXEL.match(img["src"].strip()):
+            pixels.add(match[1])
+    return {
+        "init_ids": sorted(initialized),
+        "mention_ids": sorted(mentions - initialized),
+        "pixel_ids": sorted(pixels),
+        "transmission_confirmed": None,
+    }
+
+
+def _page_signals(soup, source):
+    canonical = ""
+    link = soup.select_one('link[rel~="canonical" i][href]')
+    if link:
+        base = soup.select_one("base[href]")
+        try:
+            origin = urljoin(source, base["href"]) if base else source
+            target = urljoin(origin, link["href"].strip())
+            website(target)
+            canonical = target[:2048]
+        except ValueError:
+            canonical = ""
+
+    robots = {}
+    for meta in soup.select("meta[name][content]"):
+        agent = meta["name"].strip().lower()
+        if agent in ("robots", "yandex"):
+            tokens = re.split(r"[,\s]+", meta["content"][:1500].lower())
+            robots.setdefault(agent, set()).update(filter(None, tokens))
+    return {
+        "canonical": canonical,
+        "robots": {agent: sorted(tokens) for agent, tokens in robots.items()},
+        "noindex": any(tokens & {"none", "noindex"} for tokens in robots.values()),
+        "h1": [tag.get_text(" ", strip=True)[:250] for tag in soup.select("h1")[:8]],
+    }
+
+
 def parse_page(source, data):
     soup = BeautifulSoup(data, "html.parser")
+    for elem in soup("template"):
+        elem.decompose()
     orgs = []
     for script in soup.find_all(
         "script", type=re.compile(r"application/ld\+json", re.IGNORECASE)
@@ -190,15 +278,8 @@ def parse_page(source, data):
             signals.add("directions_click")
     if soup.select_one("form"):
         signals.add("form_present")
-    raw = str(soup)
-    counters = sorted(
-        set(
-            re.findall(
-                r"(?:\bym\s*\(\s*['\"]?|mc\.yandex\.(?:ru|com)/watch/)([1-9]\d{2,11})",
-                raw,
-            )
-        )
-    )
+    counters = counter_evidence(soup)
+    seo = _page_signals(soup, source)
 
     def meta(**attrs):
         found = soup.find("meta", attrs=attrs)
@@ -211,7 +292,7 @@ def parse_page(source, data):
         n.get_text(" ", strip=True)[:600]
         for n in soup.select("address, [itemprop=streetAddress]")
     ][:8]
-    for elem in soup(["script", "style", "nav", "header", "footer", "template"]):
+    for elem in soup(["script", "style", "nav", "header", "footer"]):
         elem.decompose()
     lines = [
         s.strip()[:350]
@@ -224,6 +305,7 @@ def parse_page(source, data):
     ]
     return {
         "source": source,
+        **seo,
         "title": title,
         "site_name": site_name,
         "description": description,
@@ -233,7 +315,8 @@ def parse_page(source, data):
         "addresses": address,
         "contact_evidence": list(dict.fromkeys(lines))[:18],
         "signals": sorted(signals),
-        "counter_ids": counters,
+        "counter_ids": counters["init_ids"],
+        "counter_evidence": counters,
     }, list(dict.fromkeys(contact_links))
 
 
@@ -259,49 +342,104 @@ def inspect_site(url):
     return {"pages": pages, "incomplete_pages": warnings}
 
 
+def _add_candidate(fields, field, value, source):
+    if value:
+        entry = {"value": value, "source": source}
+        if entry not in fields.setdefault(field, []):
+            fields[field].append(entry)
+
+
+def _draft_fields(fields):
+    conflicts = {
+        key: rows
+        for key, rows in fields.items()
+        if key
+        in (
+            "name",
+            "legalName",
+            "telephone",
+            "email",
+            "address",
+            "openingHours",
+            "openingHoursSpecification",
+            "geo",
+            "entrance",
+        )
+        and any(row["value"] != rows[0]["value"] for row in rows[1:])
+    }
+    missing = [
+        key
+        for key in ("name", "address", "telephone", "openingHours")
+        if not fields.get(key)
+        and not (key == "openingHours" and fields.get("openingHoursSpecification"))
+    ]
+    return {
+        "fields": fields,
+        "conflicts": conflicts,
+        # Coordinates alone do not identify a confirmed customer entrance.
+        "needs_confirmation": list(
+            dict.fromkeys([*missing, *conflicts, "category", "entrance"])
+        ),
+    }
+
+
 def business_draft(url):
     evidence = inspect_site(url)
     pages = evidence["pages"]
-    candidates = {}
+    candidates, branches = {}, {}
 
-    def add(field, value, source):
-        if value:
-            entry = {"value": value, "source": source}
-            if entry not in candidates.setdefault(field, []):
-                candidates[field].append(entry)
+    def add_address(address, source, organization=None):
+        if not address:
+            return
+        key = json.dumps(address, sort_keys=True, ensure_ascii=False)
+        fields = branches.setdefault(key, {})
+        _add_candidate(fields, "address", address, source)
+        _add_candidate(candidates, "address", address, source)
+        # Only a single-address organization associates these values with a
+        # particular location. Never pair page-wide phone lists by position.
+        if organization:
+            for k in FIELDS:
+                if k != "address":
+                    _add_candidate(fields, k, organization.get(k), source)
 
     for page in pages:
+        source = page["source"]
         for org in page["organizations"]:
+            addresses = org.get("address")
+            if not isinstance(addresses, list):
+                addresses = [addresses]
+            for address in addresses:
+                add_address(address, source, org if len(addresses) == 1 else None)
             for k in FIELDS:
-                add(k, org.get(k), page["source"])
+                if k != "address":
+                    _add_candidate(candidates, k, org.get(k), source)
+        for address in page["addresses"]:
+            add_address(address, source)
         for k, values in (
             ("telephone", page["phones"]),
             ("email", page["emails"]),
-            ("address", page["addresses"]),
         ):
             for v in values:
-                add(k, v, page["source"])
-        add("description", page["description"], page["source"])
-        add("name", page["site_name"], page["source"])
+                _add_candidate(candidates, k, v, source)
+        _add_candidate(candidates, "description", page["description"], source)
+        _add_candidate(candidates, "name", page["site_name"], source)
+    summary = _draft_fields(candidates)
+    if len(branches) > 1:
+        summary["fields"] = {}
     return {
         "website": pages[0]["source"],
-        "fields": candidates,
-        "evidence": evidence,
-        "needs_confirmation": [
-            k
-            for k in (
-                "name",
-                "address",
-                "telephone",
-                "openingHours",
-                "category",
-                "entrance",
-            )
-            if not candidates.get(k)
-            and not (
-                k == "openingHours" and candidates.get("openingHoursSpecification")
-            )
+        **summary,
+        "choice_required": len(branches) > 1 or bool(summary["conflicts"]),
+        "branches": [
+            {
+                **_draft_fields(fields),
+                "sources": list(
+                    dict.fromkeys(row["source"] for row in fields["address"])
+                ),
+            }
+            for fields in branches.values()
         ],
+        "evidence": evidence,
         "business_cabinet": "https://business.yandex.ru/companies/",
         "webmaster_cabinet": "https://webmaster.yandex.ru/sites/",
     }

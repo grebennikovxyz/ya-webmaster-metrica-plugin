@@ -1,13 +1,13 @@
 import argparse
 import getpass
 import json
+import os
 import sys
 import time
 
 import keyring
-from keyring.errors import PasswordDeleteError
 
-from . import search_api
+from . import search_api, setup_auth
 from .access import KEYRING, SERVICES
 from .state import transaction
 
@@ -18,9 +18,18 @@ def main():
     actions.add_parser("serve", help="Start the MCP stdio server")
     setup = actions.add_parser("connect", help="Открыть мастер подключения Яндекса")
     services = (*SERVICES, "wordstat", "search-api")
-    setup.add_argument("service", choices=services, nargs="?")
+    setup.add_argument(
+        "service",
+        choices=(*services, "both"),
+        nargs="?",
+        help="both подключает Вебмастер и Метрику вместе",
+    )
     setup.add_argument("--account", default="", help="Предзаполнить логин в мастере")
-    setup.add_argument("--desktop", action="store_true", help="Открыть прежний локальный мастер Tk")
+    setup.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Локальное окно для webmaster, metrica, both, search-api или wordstat",
+    )
     setup.add_argument(
         "--manage",
         action="store_true",
@@ -56,11 +65,10 @@ def main():
     )
     args = parser.parse_args()
     if args.action == "serve":
-        from .server import mcp
-
         from .plugin_catalog import catalog
-
+        from .server import mcp
         from .state import state_dir
+
         catalog.record_launch((state_dir() / "state.sqlite3").exists())
         catalog.background()
         mcp.run()
@@ -75,76 +83,138 @@ def main():
             parser.exit(1, f"{exc}\n")
         print(json.dumps(data, ensure_ascii=False, indent=2))
     elif args.action == "connect":
-        if args.desktop:
-            if args.terminal:
-                parser.error("Выберите один интерфейс подключения.")
-            from .wizard import window
-            window(args.account, args.service, args.manage)
-            return
-        if args.manage and (
-            args.terminal or args.service not in (None, "webmaster", "metrica")
-        ):
+        if args.desktop and args.terminal:
             parser.error(
-                "--manage применяется в графическом мастере Вебмастера и Метрики."
+                "Выберите один интерфейс подключения, --desktop или --terminal."
             )
-        if not args.terminal:
-            from .connect_browser import begin_plugin_connection, session
-            service = args.service or input("Сервис (webmaster, metrica, both, search-api, wordstat, geocoder, router, indexnow): ").strip()
+        if args.terminal and not args.service:
+            parser.error("Для --terminal укажите сервис, например webmaster.")
+        service = args.service
+        if not service and not args.desktop:
+            service = input(f"Сервис ({', '.join((*services, 'both'))}): ").strip()
             if service not in (*services, "both"):
                 parser.error("Выберите сервис из списка.")
+        oauth = service in (None, "webmaster", "metrica", "both")
+        cloud = service in ("wordstat", "search-api")
+        if (args.manage or args.account) and (args.terminal or not oauth):
+            parser.error(
+                "--manage и --account доступны при входе через Яндекс, "
+                "например ya-webmaster connect both --desktop --manage."
+            )
+        if args.desktop:
+            if not (oauth or cloud):
+                parser.error(
+                    f"Для готового ключа выполните ya-webmaster connect {service} --terminal."
+                )
+            from .wizard import window
+
+            window(args.account, service, args.manage)
+            return
+        if not args.terminal:
+            from .connect_browser import begin_plugin_connection, session
+
+            fallback = "--desktop" if oauth or cloud else "--terminal"
+            if args.manage:
+                fallback += " --manage"
+            print(
+                f"Если страница недоступна, подключитесь локально командой ya-webmaster connect {service} {fallback}"
+            )
             options = {}
-            if service in ("webmaster", "metrica", "both"):
-                options = {"account":args.account or input("Аккаунт Яндекса: ").strip(),
-                           "client_id":input("Публичный Client ID: ").strip(), "manage":args.manage}
-            elif service in ("search-api", "wordstat", "geocoder", "router"):
-                print(search_api.BILLING if service in ("search-api","wordstat") else "Проверка ключа Карт использует один запрос по вашему тарифу.")
+            if oauth:
+                options = {
+                    "account": args.account or input("Аккаунт Яндекса: ").strip(),
+                    "client_id": input("Публичный Client ID: ").strip(),
+                    "manage": args.manage,
+                }
+            elif cloud or service in ("geocoder", "router"):
+                print(
+                    search_api.BILLING_NOTICE
+                    if cloud
+                    else "Проверка ключа Карт использует один запрос по вашему тарифу."
+                )
                 if input("Продолжить? [да/нет] ").strip().lower() != "да":
                     return
                 options["enable_paid"] = True
-                if service in ("search-api","wordstat"):
+                if cloud:
                     options["folder_id"] = input("Folder ID: ").strip()
-            session.interactive(lambda: begin_plugin_connection(service, **options))
-            return
-        if not args.service:
-            parser.error("Для --terminal укажите сервис, например webmaster.")
+            try:
+                return session.interactive(
+                    lambda: begin_plugin_connection(
+                        service, verify_form=True, **options
+                    )
+                )
+            except (setup_auth.SetupError, search_api.SearchAPIError) as exc:
+                parser.exit(1, f"{exc}\n")
+            except Exception:  # noqa: BLE001 - errors can contain private URLs
+                parser.exit(
+                    1,
+                    "Не удалось открыть или завершить подключение. Проверьте сеть и системное хранилище.\n",
+                )
         if not sys.stdin.isatty():
             parser.error("Enter credentials in a local interactive terminal")
-        if args.service in ("wordstat", "search-api"):
-            print(search_api.BILLING)
-            print(f"Тариф Яндекса — {search_api.PRICING}")
+        if cloud:
+            print(search_api.BILLING_NOTICE)
             if (
                 input("Включить платные Поиск и Вордстат? [да/нет] ").strip().lower()
                 != "да"
             ):
                 return
-            folder = input("Folder ID каталога Яндекс Cloud: ")
-            key = getpass.getpass("API-ключ сервисного аккаунта: ")
             try:
-                search_api.save_connection(*search_api.check_connection(folder, key))
+                revision = search_api.connection_revision()
+                folder = search_api.validate_folder(
+                    input("Folder ID каталога Яндекс Cloud: ")
+                )
+                key = getpass.getpass("API-ключ сервисного аккаунта: ")
+                checked = search_api.check_connection(folder, key)
+                search_api.save_connection(*checked, expected=revision)
             except search_api.SearchAPIError as exc:
                 parser.exit(1, f"{exc}\n")
+            except Exception:  # noqa: BLE001 - backend errors may contain credentials
+                parser.exit(1, "Не удалось сохранить ключ в системном хранилище.\n")
             print(
-                "Доступ проверен по бесплатному справочнику регионов. Настройки Поиска и Вордстата сохранены."
+                "Доступ проверен по бесплатному справочнику регионов. "
+                f"Общий каталог Поиска и Вордстата — {folder}."
             )
             return
-        value = getpass.getpass(f"{args.service} credential: ").strip()
-        if not value:
-            parser.error("Empty credential")
-        with transaction():
-            keyring.set_password(KEYRING, args.service, value)
+        selected = ("webmaster", "metrica") if service == "both" else (service,)
+        try:
+            expected = setup_auth.fingerprints(setup_auth.stored_credentials(selected))
+            value = getpass.getpass(
+                f"Готовый токен или ключ для {', '.join(selected)}: "
+            ).strip()
+            if not value:
+                parser.error("Введите непустой токен или ключ.")
+            setup_auth.save_checked(selected, value, expected)
+        except setup_auth.SetupError as exc:
+            parser.exit(1, f"{exc}\n")
+        except Exception:  # noqa: BLE001 - backend errors may contain credentials
+            parser.exit(1, "Не удалось сохранить ключ в системном хранилище.\n")
         print("Saved in the operating system credential store.")
     elif args.action == "disconnect":
+        slot = search_api.SLOT if args.service == "wordstat" else args.service
         try:
-            with transaction():
-                keyring.delete_password(
-                    KEYRING,
-                    search_api.SLOT if args.service == "wordstat" else args.service,
-                )
-        except PasswordDeleteError:
-            pass
-        print(
-            "Local credential removed. If an environment override is in use, unset it separately."
-        )
+            with transaction() as db:
+                if slot == search_api.SLOT:
+                    search_api.invalidate_forms(db)
+                found = keyring.get_password(KEYRING, slot) is not None
+                if found:
+                    keyring.delete_password(KEYRING, slot)
+                    if keyring.get_password(KEYRING, slot) is not None:
+                        parser.exit(1, "Ключ остался в системном хранилище.\n")
+        except Exception:  # noqa: BLE001 - backend errors may contain credentials
+            parser.exit(
+                1,
+                "Не удалось подтвердить удаление ключа. Проверьте системное хранилище.\n",
+            )
+        print("Локальный ключ удалён." if found else "Локальный ключ уже отсутствует.")
+        variable = SERVICES.get(slot)
+        if variable and os.environ.get(variable):
+            parser.exit(
+                1,
+                f"Доступ остаётся активным через переменную окружения {variable}. Уберите её отдельно.\n",
+            )
+        if slot == search_api.SLOT:
+            print("Общее подключение Поиска и Вордстата отключено.")
     else:
         from .watch import check
 
@@ -161,7 +231,7 @@ def main():
                     if isinstance(exc, ValueError)
                     else type(exc).__name__,
                 }
-            if result["state"] != "unchanged" or not args.every:
+            if result["state"] not in ("unchanged", "superseded") or not args.every:
                 print(json.dumps(result, ensure_ascii=True), flush=True)
             if not args.every:
                 return int(result["state"] in ("error", "incomplete"))

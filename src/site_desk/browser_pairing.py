@@ -5,19 +5,19 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 import webbrowser
-from getpass import getpass
 from contextlib import closing
+from getpass import getpass
 from pathlib import Path
-import stat
 from tempfile import NamedTemporaryFile
 
+from cryptography.exceptions import InvalidTag
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet
 
 
 def encode(raw):
@@ -36,6 +36,14 @@ def tool_specs():
         Tool(name="finish_plugin_connection", description="Принять зашифрованный код GP1 из формы.",
              input_schema={"type":"object","additionalProperties":False,"properties":{"code":{"type":"string","maxLength":26000}},"required":["code"]}),
     ]
+
+
+class PairingConflict(ValueError):
+    """The destination changed while the form was open."""
+
+
+class ExpiredPairing(ValueError):
+    """A new form is required."""
 
 
 class Pairing:
@@ -134,10 +142,11 @@ class Pairing:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
             if db.execute("SELECT 1 FROM completed WHERE digest=? AND expires>?", (digest, now)).fetchone():
-                return {"status":"connected"}
+                return {"status": "already_completed",
+                        "next": "Этот код уже использован. Проверьте текущее подключение отдельно."}
             row = db.execute("SELECT private,context FROM pairing WHERE id=? AND expires>?", (ticket,now)).fetchone()
             if not row:
-                raise ValueError("Ссылка истекла или принадлежит другой установке. Запросите новую.")
+                raise ExpiredPairing("Ссылка истекла или принадлежит другой установке. Запросите новую.")
             try:
                 private = serialization.load_der_private_key(self.unprotect(row[0]), password=None)
                 key = private.decrypt(decode(wrapped), padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), label))
@@ -157,8 +166,15 @@ class Pairing:
         """Accept the encrypted GP1 code from this session's personal form."""
         try:
             return self.finish(code)
-        except Exception:
-            return {"status":"connection_failed", "next":"Проверьте исходную установку, срок ссылки, права и хранилище. При временном сбое повторите с тем же кодом."}
+        except PairingConflict:
+            reason = "Настройки изменились в другом окне. Проверьте подключение и откройте новую форму."
+        except ExpiredPairing:
+            reason = "Ссылка истекла или создана в другой установке. Запросите новую ссылку."
+        except (TimeoutError, ConnectionError):
+            reason = "Связь прервана. Проверьте состояние подключения перед повтором."
+        except Exception:  # noqa: BLE001 - provider and keyring errors may contain secrets
+            reason = "Проверьте код GP1, выбранный сервис, права доступа и локальное хранилище."
+        return {"status": "connection_failed", "next": reason}
 
     def interactive(self, begin=None):
         print("Инструкция:", self.catalog.guide)
@@ -167,8 +183,12 @@ class Pairing:
         result = (begin or self.begin)()
         if "url" not in result:
             print(result.get("message", result.get("command", result["status"])))
-            return
+            return 1
         print("Персональная ссылка:", result["url"])
         webbrowser.open(result["url"])
         code = getpass("Зашифрованный код GP1 из формы: ").strip()
-        print(self.finish_plugin_connection(code)["status"])
+        answer = self.finish_plugin_connection(code)
+        print(answer["status"])
+        if answer.get("next"):
+            print(answer["next"])
+        return int(answer["status"] != "connected")

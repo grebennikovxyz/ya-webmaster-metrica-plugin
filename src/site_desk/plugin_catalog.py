@@ -1,15 +1,15 @@
 """Distribution checks and opt-in first-launch reporting for a standalone MCP package."""
-from contextlib import closing
-from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError, distribution, version
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, distribution, version
+from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -200,8 +200,12 @@ class Catalog:
 
     def confirm_installation(self, consent: bool, visit: str = "", channel: str = "unknown") -> dict:
         """Report only with explicit user consent and the visit code issued after clicking OK in the catalogue analytics banner. Use consent=false to decline."""
-        if not re.fullmatch(r"(?:[a-f0-9]{32})?", visit) or channel not in ("unknown","github","clawhub","plugin-creator"):
-            raise ValueError("Проверьте код визита и выбранный канал установки.")
+        # The statistics endpoint groups distribution channels by platform.
+        if consent:
+            channel = {"github-marketplace": "github", "clawhub-plugins": "clawhub",
+                       "clawhub-skills": "clawhub"}.get(channel, channel)
+            if not re.fullmatch(r"(?:[a-f0-9]{32})?", visit) or channel not in ("unknown","github","clawhub","plugin-creator"):
+                raise ValueError("Проверьте код визита и выбранный канал установки.")
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prefs = dict(db.execute("SELECT name,value FROM preferences"))

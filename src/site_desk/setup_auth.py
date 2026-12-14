@@ -189,9 +189,15 @@ def stored_credentials(services):
     for service in services:
         if os.environ.get(SERVICES[service]):
             raise SetupError(
-                f"{NAMES[service]} использует {SERVICES[service]}. Для настройки через мастер сначала уберите эту переменную из окружения."
+                f"{NAMES.get(service, service)} использует {SERVICES[service]}. "
+                "Переменная окружения имеет приоритет. Для локальной настройки сначала уберите её."
             )
-    return {s: keyring.get_password(KEYRING, s) for s in services}
+    try:
+        return {s: keyring.get_password(KEYRING, s) for s in services}
+    except Exception:  # noqa: BLE001 - never pass backend details to the CLI or chat
+        raise SetupError(
+            "Не удалось прочитать системное хранилище учётных данных."
+        ) from None
 
 
 def fingerprints(values):

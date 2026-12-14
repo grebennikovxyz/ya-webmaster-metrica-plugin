@@ -51,7 +51,12 @@ def request(
             headers=headers,
             timeout=25,
             follow_redirects=False,
-            trust_env=not (token or api_key),
+            trust_env=not (
+                token
+                or api_key
+                or (params and "apikey" in params)
+                or (isinstance(body, dict) and "key" in body)
+            ),
         )
     except httpx.RequestError:
         if api_key:

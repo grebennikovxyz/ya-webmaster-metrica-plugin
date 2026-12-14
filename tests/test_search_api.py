@@ -14,7 +14,8 @@ from site_desk import search_api as api
 
 
 @pytest.fixture
-def cloud(monkeypatch):
+def cloud(monkeypatch, tmp_path):
+    monkeypatch.setenv("SITE_DESK_STATE_DIR", str(tmp_path))
     slots = {}
     monkeypatch.setattr(
         api.keyring, "get_password", lambda service, slot: slots.get(slot)
@@ -59,7 +60,60 @@ def cloud(monkeypatch):
     return calls, replies, slots
 
 
-def test_terminal_warning_and_free_activation(monkeypatch, capsys, cloud, tmp_path):
+def test_visibility_requires_exact_once_approved_plan(cloud):
+    calls, _, _ = cloud
+    args = {
+        "site_url": "https://example.ru",
+        "queries": ["печать", "А2", "печать"],
+        "region": 213,
+    }
+    api.save_connection("test-folder", "fixture-only")
+    preview = call("search_visibility", **args)
+    assert preview["planned_requests"] == 2 and api.PRICING in preview["billing"]
+    assert not calls
+    approved = {"plan_id": preview["plan_id"], "max_paid_requests": 2}
+    for override in (
+        {"region": 1},
+        {"queries": ["А3", "A4"]},
+        {"max_paid_requests": 1},
+    ):
+        with pytest.raises(ToolError):
+            call("search_visibility", **{**args, **approved, **override})
+    assert not calls
+    result = call("search_visibility", **args, **approved)
+    assert (
+        len(calls) == 2 and result["attempted"] == 2 and result["status"] == "complete"
+    )
+    assert result["queries"][0]["site_positions"] == [2]
+    assert "fixture-only" not in str(result)
+    assert {r["domain"]: r["queries"] for r in result["competitors"]} == {
+        "other.example.org": 2,
+        "example.ru.test.org": 2,
+    }
+    with pytest.raises(ToolError):
+        call("search_visibility", **args, **approved)
+    assert len(calls) == 2
+
+
+def test_visibility_stops_on_timeout_and_rejects_a_new_connection(cloud):
+    calls, replies, _ = cloud
+    args = {"site_url": "https://example.ru", "queries": ["x", "y"], "region": 213}
+    api.save_connection("test-folder", "fixture-only")
+    old = call("search_visibility", **args)
+    api.save_connection("test-folder", "fixture-only")
+    with pytest.raises(ToolError):
+        call("search_visibility", **args, plan_id=old["plan_id"], max_paid_requests=2)
+    assert not calls
+    replies["search"] = httpx.ReadTimeout("fixture-only")
+    fresh = call("search_visibility", **args)
+    result = call(
+        "search_visibility", **args, plan_id=fresh["plan_id"], max_paid_requests=2
+    )
+    assert result["status"] == "uncertain" and result["attempted"] == len(calls) == 1
+    assert result["unattempted"] == 1 and "fixture-only" not in str(result)
+
+
+def test_terminal_warning_and_free_activation(monkeypatch, capsys, cloud):
     calls, replies, slots = cloud
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(
@@ -88,7 +142,6 @@ def test_terminal_warning_and_free_activation(monkeypatch, capsys, cloud, tmp_pa
         api.configured()
         and [path for path, _ in calls] == ["wordstat/getRegionsTree"] * 2
     )
-    monkeypatch.setenv("SITE_DESK_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["ya-webmaster", "disconnect", "search-api"])
     cli.main()
     assert not api.configured()

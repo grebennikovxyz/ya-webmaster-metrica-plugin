@@ -23,7 +23,9 @@ def window(account="", service=None, manage=False):
     client = tk.StringVar(value=os.environ.get("YA_WEBMASTER_CLIENT_ID", ""))
     code, feedback = tk.StringVar(), tk.StringVar()
     management = tk.BooleanVar(value=manage)
-    checked = {s: tk.BooleanVar(value=service in (None, s)) for s in auth.SCOPES}
+    checked = {
+        s: tk.BooleanVar(value=service in (None, "both", s)) for s in auth.SCOPES
+    }
     session = None
     expected = {}
 
@@ -105,7 +107,17 @@ def window(account="", service=None, manage=False):
 
     def cloud_setup(folder_id=""):
         page(None, "Поиск Яндекса и Вордстат")
+        back = root.destroy if service in ("wordstat", "search-api") else choose
+        try:
+            revision = search_api.connection_revision()
+        except Exception:  # noqa: BLE001 - never expose local state paths
+            label(
+                "Не удалось прочитать состояние подключения. Проверьте доступ к хранилищу."
+            )
+            nav("Повторить", cloud_setup, back)
+            return
         label(search_api.BILLING, foreground="#923525")
+        label(search_api.PRICING)
         ttk.Button(
             box,
             text="Открыть тарифы Яндекса",
@@ -134,7 +146,11 @@ def window(account="", service=None, manage=False):
 
         def save_verified(credentials):
             try:
-                search_api.save_connection(*credentials)
+                search_api.save_connection(*credentials, expected=revision)
+            except search_api.SearchAPIConflict as exc:
+                cloud_setup()
+                feedback.set(str(exc))
+                return
             except Exception:  # noqa: BLE001 - storage errors can contain private details
                 cloud_setup(credentials[0])
                 feedback.set(
@@ -142,6 +158,7 @@ def window(account="", service=None, manage=False):
                 )
                 return
             page(None, "Поиск и Вордстат настроены")
+            label(f"Общий каталог Поиска и Вордстата — {credentials[0]}.")
             label("Справочник регионов получен. Ключ сохранён в системном хранилище.")
             ttk.Button(box, text="Готово", command=root.destroy).pack(
                 anchor="e", pady=10
@@ -157,11 +174,7 @@ def window(account="", service=None, manage=False):
                 lambda: cloud_setup(args[0]),
             )
 
-        nav(
-            "Включить платные Поиск и Вордстат",
-            enable,
-            root.destroy if service in ("wordstat", "search-api") else choose,
-        )
+        nav("Включить платные Поиск и Вордстат", enable, back)
 
     def choose():
         page(1, "Какой аккаунт подключить?")
