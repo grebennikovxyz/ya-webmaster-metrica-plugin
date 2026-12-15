@@ -7,6 +7,18 @@ from zoneinfo import ZoneInfo
 from .access import credential, domain, met, request, website
 from .state import transaction
 
+COUNTER_FIELDS = (
+    "id",
+    "name",
+    "site",
+    "site2",
+    "mirrors",
+    "mirrors2",
+    "permission",
+    "labels",
+    "time_zone_name",
+)
+
 
 def positive(value):
     if type(value) is not int or value < 1:
@@ -15,18 +27,13 @@ def positive(value):
 
 
 def counter_info(counter_id):
-    counter = met("GET", f"/counter/{positive(counter_id)}")["counter"]
+    counter = met(
+        "GET", f"/counter/{positive(counter_id)}", params={"field": "mirrors"}
+    )["counter"]
     return {
         k: counter[k]
         for k in (
-            "id",
-            "name",
-            "site",
-            "site2",
-            "mirrors",
-            "mirrors2",
-            "labels",
-            "permission",
+            *COUNTER_FIELDS,
             "code",
             "code_status",
             "activity_status",
@@ -39,25 +46,57 @@ def counter_info(counter_id):
 def list_counters(offset=1, limit=100):
     if not 1 <= limit <= 1000 or not 1 <= offset <= 100000:
         raise ValueError("limit 1..1000, offset 1..100000")
-    data = met("GET", "/counters", params={"offset": offset, "per_page": limit})
-    rows = [
-        {
-            k: r[k]
-            for k in ("id", "name", "site", "site2", "permission", "labels")
-            if k in r
-        }
-        for r in data["counters"]
-    ]
+    data = met(
+        "GET",
+        "/counters",
+        params={"offset": offset, "per_page": limit, "field": "mirrors"},
+    )
+    rows = [{k: r[k] for k in COUNTER_FIELDS if k in r} for r in data["counters"]]
     more = offset + len(rows)
+    total = data.get("rows")
+    has_more = len(rows) == limit if total is None else more <= total
+    if has_more and (not rows or (more > 100000 and total is not None)):
+        raise ValueError("Metrica returned an incomplete list of counters")
     return {
         "counters": rows,
-        "next_offset": more if len(rows) == limit and more <= 100000 else None,
+        "next_offset": more if has_more and more <= 100000 else None,
     }
 
 
+def _counter_host(value):
+    if isinstance(value, dict):
+        value = value.get("site")
+    if not isinstance(value, str) or not value:
+        return ""
+    return domain(value if "://" in value else "https://" + value)
+
+
 def counter_domain(row):
-    value = (row.get("site2") or {}).get("site") or row.get("site") or ""
-    return domain(value if "://" in value else "https://" + value) if value else ""
+    return _counter_host(row.get("site2")) or _counter_host(row.get("site"))
+
+
+def _counter_bindings(row):
+    primary = counter_domain(row)
+    hosts = {primary} if primary else set()
+    # A missing mirror list is not evidence that the counter has no mirrors.
+    lists = [row[k] for k in ("mirrors2", "mirrors") if k in row]
+    complete = bool(primary and lists)
+    for mirrors in lists:
+        if not isinstance(mirrors, list):
+            complete = False
+            continue
+        for mirror in mirrors:
+            host = _counter_host(mirror)
+            if host:
+                hosts.add(host)
+            else:
+                complete = False
+    return hosts, complete
+
+
+def counter_domains(row) -> set[str]:
+    """Primary domain and all explicit mirrors, retaining subdomains including www."""
+    return _counter_bindings(row)[0]
 
 
 def ensure_counter(site_url, name, timezone, autogoals):
@@ -67,13 +106,37 @@ def ensure_counter(site_url, name, timezone, autogoals):
     ZoneInfo(timezone)
     with transaction():
         matches = []
+        unchecked = []
+        seen = set()
         offset = 1
         while offset:
             page = list_counters(offset, 1000)
-            matches.extend(
-                row for row in page["counters"] if counter_domain(row) == site
-            )
+            for row in page["counters"]:
+                counter_id = positive(row.get("id"))
+                if counter_id in seen:
+                    raise ValueError("Metrica returned an incomplete list of counters")
+                seen.add(counter_id)
+                hosts, complete = _counter_bindings(row)
+                if site not in hosts and not complete:
+                    info = counter_info(counter_id)
+                    if info.get("id") != counter_id:
+                        raise ValueError(
+                            "Metrica returned inconsistent counter details"
+                        )
+                    row = {**row, **{k: info[k] for k in COUNTER_FIELDS if k in info}}
+                    hosts, complete = _counter_bindings(row)
+                if site in hosts:
+                    matches.append(row)
+                elif not complete:
+                    unchecked.append(counter_id)
             offset = page["next_offset"]
+        if unchecked:
+            return {
+                "created": False,
+                "status": "incomplete",
+                "unchecked_counter_ids": unchecked,
+                "existing": matches,
+            }
         if matches:
             return {"created": False, "existing": matches}
         counter = {
@@ -201,39 +264,139 @@ def tagged_link(url, source, medium, campaign, content=None, term=None):
     return urlunsplit(u._replace(query=urlencode(pairs)))
 
 
-def report(counter_id, start, end, dimension, goal_id=None):
-    if date.fromisoformat(start) > date.fromisoformat(end):
-        raise ValueError("Invalid report period")
-    metrics = ["ym:s:visits", "ym:s:users", "ym:s:bounceRate"]
-    if goal_id is not None:
-        metrics.extend(
+def _report_filters(landing_domain, yandex_organic, device):
+    filters = []
+    if landing_domain is not None:
+        if not isinstance(landing_domain, str):
+            raise ValueError("Expected a bare landing domain")
+        host = landing_domain.encode("idna").decode().lower().removesuffix(".")
+        if len(host) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        ):
+            raise ValueError("Expected a bare landing domain")
+        filters.append(f"ym:s:startURLDomain=='{host}'")
+    if type(yandex_organic) is not bool:
+        raise ValueError("yandex_organic must be a boolean")
+    if yandex_organic:
+        filters.extend(
             [
-                f"ym:s:goal{positive(goal_id)}reaches",
-                f"ym:s:goal{goal_id}conversionRate",
+                "ym:s:lastTrafficSource=='organic'",
+                "ym:s:lastSourceEngine=='organic.yandex'",
             ]
         )
+    if device is not None:
+        if device not in ("desktop", "mobile", "tablet", "tv"):
+            raise ValueError("Unknown Metrica device category")
+        filters.append(f"ym:s:deviceCategory=='{device}'")
+    return " AND ".join(filters)
+
+
+def _report_metrics(goal_id, goal_ids):
+    ids = [] if goal_id is None else [positive(goal_id)]
+    if goal_ids is not None:
+        ids.extend(positive(item) for item in goal_ids)
+    # Metrica permits 20 metrics per request. Preserve the caller's goal order.
+    unique = dict.fromkeys(ids)
+    if len(unique) > 5:
+        raise ValueError("Choose at most five distinct goals per report")
+    metrics = ["ym:s:visits", "ym:s:users", "ym:s:bounceRate"]
+    for goal in unique:
+        metrics.extend(
+            [
+                f"ym:s:goal{goal}reaches",
+                f"ym:s:goal{goal}conversionRate",
+                f"ym:s:goal{goal}visits",
+            ]
+        )
+    return metrics
+
+
+def report(
+    counter_id,
+    start,
+    end,
+    dimension,
+    goal_id=None,
+    *,
+    offset=1,
+    limit=100,
+    goal_ids=None,
+    landing_domain=None,
+    yandex_organic=False,
+    device=None,
+):
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if first > last:
+        raise ValueError("Invalid report period")
+    if (
+        type(offset) is not int
+        or offset < 1
+        or type(limit) is not int
+        or not 1 <= limit <= 1000
+    ):
+        raise ValueError("Expected offset >= 1 and limit 1..1000")
+    metrics = _report_metrics(goal_id, goal_ids)
+    filters = _report_filters(landing_domain, yandex_organic, device)
     dims = {
         "sources": "ym:s:lastTrafficSource",
         "utm": "ym:s:lastUTMCampaign",
         "landing": "ym:s:startURLPath",
+        "landing_url": "ym:s:startURL",
         "days": "ym:s:date",
     }
+    if dimension not in dims:
+        raise ValueError("Unknown Metrica report dimension")
     params = {
         "ids": positive(counter_id),
         "metrics": ",".join(metrics),
         "dimensions": dims[dimension],
-        "date1": start,
-        "date2": end,
-        "limit": 100,
+        "sort": "-ym:s:visits," + dims[dimension],
+        "date1": first.isoformat(),
+        "date2": last.isoformat(),
+        "limit": limit,
+        "offset": offset,
     }
+    if filters:
+        params["filters"] = filters
     data = request(
         "GET",
         "https://api-metrika.yandex.net/stat/v1/data",
         token=credential("metrica"),
         params=params,
     )
-    return {
+    count = len(data["data"])
+    total = data.get("total_rows")
+    if total is None or data.get("total_rows_rounded"):
+        has_more = count == limit
+    else:
+        has_more = offset + count <= total
+        if has_more and not count:
+            raise ValueError("Metrica returned an incomplete report page")
+    result = {
         k: data[k]
-        for k in ("data", "totals", "total_rows", "sampled", "sample_share", "query")
+        for k in (
+            "data",
+            "totals",
+            "total_rows_rounded",
+            "sampled",
+            "sample_share",
+            "sample_size",
+            "sample_space",
+            "contains_sensitive_data",
+            "data_lag",
+            "query",
+        )
         if k in data
+    }
+    return {
+        **result,
+        "total_rows": total,
+        "metrics": metrics,
+        "offset": offset,
+        "limit": limit,
+        "returned_rows": count,
+        "next_offset": offset + count if has_more else None,
+        "has_more": has_more,
+        "truncated": has_more,
     }

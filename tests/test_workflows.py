@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import os
 import socket
 import sys
@@ -10,6 +11,29 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from site_desk import access, analytics, intake, maps, search, server, watch
+
+
+@pytest.mark.parametrize("encoding", ["gzip", ""])
+def test_compressed_homepage(encoding):
+    response = Mock()
+    response.getheader.return_value = encoding
+    response.read.return_value = gzip.compress(HTML)
+    parsed, _ = intake.parse_page(HOME, intake.html_body(response))
+    assert parsed["title"] == "Studio"
+
+
+def test_invalid_or_oversized_gzip(monkeypatch):
+    monkeypatch.setattr(intake, "MAX_BYTES", 64)
+    response = Mock()
+    response.getheader.return_value = "gzip"
+    for body, error in [
+        (b"truncated", "Incomplete"),
+        (gzip.compress(b"a" * 65), "exceeds"),
+    ]:
+        response.read.return_value = body
+        with pytest.raises(ValueError, match=error):
+            intake.html_body(response)
+
 
 HOME = "https://example.org/"
 HTML = b"""<title>Studio</title><meta property="og:site_name" content="Site Studio">
