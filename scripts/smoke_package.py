@@ -51,7 +51,58 @@ async def smoke(config, root, state_dir):
             "webmaster_history",
             "webmaster_monitor",
             "seo_pages",
+            "agency_project",
+            "geo_observe",
+            "agency_week",
+            "cooperation_brief",
         } <= names
+        assert not {"grant", "cooperate", "agency_forget"} & names
+
+        async def call(name, **params):
+            result = await client.call_tool(name, params)
+            assert not result.isError, result.content
+            return result.structuredContent or json.loads(result.content[0].text)
+
+        site = "https://studio.example"
+        project = await call(
+            "agency_project",
+            site_url=site,
+            brand="Клён",
+            region="Москва",
+            topics=["Печать книг"],
+        )
+        assert len(project["prompts"]) == 3
+        day = "2025-05-08"
+        result = await call(
+            "geo_observe",
+            site_url=site,
+            observations=[
+                {
+                    "kind": "observed",
+                    "provider": "Fixture",
+                    "model": "test",
+                    "day": day,
+                    "region": "Москва",
+                    "prompt": project["prompts"][0],
+                    "answer": "Клён",
+                    "sources": [site + "/?redacted=true"],
+                }
+            ],
+        )
+        assert result["added"] == 1
+        week = await call("agency_week", site_url=site, end=day)
+        assert week["current"]["citations"] == 1 and week["current"]["mentions"] == 1
+        assert week["seo"] is None and "redacted" not in str(week)
+        denied = await client.call_tool(
+            "cooperation_brief",
+            {
+                "source": site,
+                "target": "https://other.example",
+                "scope": "lessons",
+                "end": day,
+            },
+        )
+        assert denied.isError and "разрешени" in str(denied.content)
         preview = await client.call_tool(
             "search_visibility",
             {
@@ -77,7 +128,7 @@ async def smoke(config, root, state_dir):
         assert not result.isError and "rtt=pd" in str(result.content)
         assert len(list((state_dir / "maps").glob("*.gpx"))) == 1
         print(
-            f"{len(names)} tools, billing warning, zero-cost preview, walking link and GPX OK"
+            f"{len(names)} tools, GEO week, isolated sites, billing warning, zero-cost preview, walking link and GPX OK"
         )
 
 
