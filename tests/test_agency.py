@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -93,12 +94,23 @@ def test_no_invented_citation_failure(project):
     assert all(t["code"] != "citation" for t in r["priorities"])
 
 
+@pytest.mark.parametrize("model", [None, "версия не указана", "unknown"])
+def test_unidentified_model_is_kept_out_of_changes(project, model):
+    geo.geo_observe(
+        SITE, [row(project, model=model), row(project, model=model, day="2026-05-07")]
+    )
+    r = agency.agency_week(SITE, END)
+    assert r["current"]["answers"] == 1 and r["paired"]["answers"] == 0
+    assert r["paired"]["citation_delta_pp"] is None
+
+
 def report(sampled=False):
     def met(visits, goal):
         return {"visits": visits, "goals": {"42": {"visits": goal, "reaches": 99}}}
 
     return {
         "sampled": sampled,
+        "time_zone": "Europe/Moscow",
         "previous_sampled": False,
         "missing_webmaster_dates": [],
         "previous_missing_webmaster_dates": [],
@@ -167,6 +179,19 @@ def test_incomplete_data_warns_first(monkeypatch):
     r = agency.agency_week(SITE, END, include_seo=True)
     assert r["priorities"][0]["code"] == "coverage"
     assert not {"goal_drop", "snippet", "conversion"} & {
+        t["code"] for t in r["priorities"]
+    }
+
+
+@pytest.mark.parametrize("lag,days_back", [(0, 0), (172800, 1)])
+def test_unfinished_metrica_day_does_not_drive_actions(monkeypatch, lag, days_back):
+    data = report()
+    data.update(time_zone="Pacific/Pago_Pago", data_lag=lag)
+    monkeypatch.setattr(performance, "pages", Mock(return_value=data))
+    end = (datetime.now(UTC) - timedelta(hours=11, days=days_back)).date().isoformat()
+    r = agency.agency_week(SITE, end, include_seo=True)
+    assert r["priorities"][0]["code"] == "coverage"
+    assert not {"goal_drop", "conversion", "traffic"} & {
         t["code"] for t in r["priorities"]
     }
 

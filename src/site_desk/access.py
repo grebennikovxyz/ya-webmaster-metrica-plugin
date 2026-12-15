@@ -112,4 +112,10 @@ def website(value):
 
 
 def domain(value):
-    return website(value).hostname.encode("idna").decode().lower().rstrip(".")
+    host = website(value).hostname.removesuffix(".")
+    ascii_host = host.encode("idna").decode().lower()
+    # IDNA 2003 can silently fold distinct modern domains (e.g. ß to ss).
+    # For non-round-tripping names require the exact ASCII form from the owner.
+    if not host.isascii() and ascii_host.encode().decode("idna") != host:
+        raise ValueError("Неоднозначный домен. Укажите точное имя в формате Punycode.")
+    return ascii_host

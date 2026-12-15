@@ -1,7 +1,8 @@
 """Weekly choices for one origin. No account discovery or paid API calls."""
 
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import geo, performance
 from .state import transaction
@@ -49,7 +50,7 @@ def _panel(current, previous):
             date.fromisoformat(r["day"]).weekday(),
         )
 
-    prior = {key(r): r for r in previous}
+    prior = {key(r): r for r in previous if r["model"]}
     matches = [(r, prior[key(r)]) for r in current if key(r) in prior]
     known = [(r, p) for r, p in matches if None not in (r["cited"], p["cited"])]
     return {
@@ -156,7 +157,17 @@ def _funnel(pages, goal):
     }
 
 
-def _seo_tasks(report, goal):
+def _period_closed(report, last):
+    try:
+        zone = ZoneInfo(report.get("time_zone") or "Etc/GMT+12")
+        lag = report.get("data_lag") or 0
+        available = datetime.now(UTC) - timedelta(seconds=max(0, lag))
+        return last < available.astimezone(zone).date()
+    except (ZoneInfoNotFoundError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _seo_tasks(report, goal, last):
     tasks = {}
 
     def best(code, metric):
@@ -168,13 +179,20 @@ def _seo_tasks(report, goal):
     uncertain = (
         report["sampled"] is not False or report["previous_sampled"] is not False
     )
-    if incomplete or uncertain:
+    closed = _period_closed(report, last)
+    if incomplete or uncertain or not closed:
         tasks["coverage"] = _task(
             "coverage",
-            {"missing_dates": list(incomplete), "sampling_or_unknown": uncertain},
-            "Сверить даты Вебмастера и полноту выборки Метрики до выводов о динамике.",
+            {
+                "missing_dates": list(incomplete),
+                "sampling_or_unknown": uncertain,
+                "period_closed": closed,
+            },
+            "Проверить завершение суток, задержку данных, даты Вебмастера и выборку Метрики.",
             "Проверить обе недели за полные периоды.",
         )
+    if not closed:
+        return tasks
     if not goal:
         tasks["goal"] = _task(
             "goal",
@@ -258,7 +276,7 @@ def agency_week(site_url: str, end: str, include_seo: bool = False) -> dict:
             goal_ids=[goal] if goal else [],
             compare_previous=True,
         )
-        tasks.update(_seo_tasks(data, goal))
+        tasks.update(_seo_tasks(data, goal, last))
         seo = {k: v for k, v in data.items() if k != "pages"}
         seo["page_count"] = len(data["pages"])
         seo["current"] = _funnel(data["pages"], goal)

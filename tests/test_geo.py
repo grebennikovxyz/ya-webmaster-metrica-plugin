@@ -100,6 +100,30 @@ def test_idempotence_minimization_and_boundaries(tmp_path):
         assert value.encode() not in raw
 
 
+def test_attach_analytics_later_without_rewriting_answers():
+    p = create()
+    geo.geo_observe(SITE, [answer(p)])
+    assert create(counter_id=8)["counter_id"] == 8
+    assert create(counter_id=8, goal_id=3)["goal_id"] == 3
+    with pytest.raises(ValueError):
+        create(counter_id=99, goal_id=3)
+    with pytest.raises(ValueError):
+        create(counter_id=8, goal_id=42)
+    with transaction() as db:
+        assert geo.profile(db, SITE)["counter_id"] == 8
+        assert len(geo.records(db, SITE, "2026-05-01", "2026-05-08")) == 1
+
+
+def test_ambiguous_domain_cannot_alias_site_or_citation():
+    p = create("https://fass.example")
+    with pytest.raises(ValueError):
+        create("https://faß.example")
+    with pytest.raises(ValueError):
+        geo.geo_observe(p["site_url"], [answer(p, sources=["https://faß.example"])])
+    assert geo.origin("https://пример.рф") == "https://xn--e1afmkfd.xn--p1ai"
+    assert geo.origin("https://xn--fa-hia.example") != p["site_url"]
+
+
 def test_conflicting_batch_is_atomic():
     p = create()
     geo.geo_observe(SITE, [answer(p)])

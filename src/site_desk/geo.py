@@ -21,7 +21,7 @@ Names = Annotated[list[Label], Field(max_length=20)]
 class Observation(BaseModel, extra="forbid"):
     kind: Literal["observed"]
     provider: Label
-    model: Label
+    model: Label | None
     region: Label
     prompt: Annotated[str, Field(min_length=1, max_length=500)]
     day: str
@@ -95,7 +95,7 @@ def agency_project(
     counter_id: int | None = None,
     goal_id: int | None = None,
 ) -> dict:
-    """Создай локальный профиль одного сайта и нейтральные вопросы. Темы — услуги без брендов. Согласуй счётчик и главную цель с владельцем."""
+    """Создай локальный профиль одного сайта и нейтральные вопросы. Темы — услуги без брендов. По согласованию с владельцем дополни те же параметры недостающим счётчиком или главной целью."""
     site = origin(site_url)
     names = [brand, *(aliases or []), *(competitors or [])]
     labels = [*names, region, *topics]
@@ -134,10 +134,20 @@ def agency_project(
             "INSERT OR IGNORE INTO agency_sites VALUES (?,?)",
             (site, json.dumps(project)),
         )
-        if profile(db, site) != project:
+        saved = profile(db, site)
+        if saved == project:
+            return project
+        # Only empty analytics bindings may be filled after the first observation.
+        for key in ("counter_id", "goal_id"):
+            if saved[key] is None:
+                saved[key] = project[key]
+        if saved != project:
             raise ValueError(
                 "Профиль уже существует. Проверьте его через agency_week. История сохранена."
             )
+        db.execute(
+            "UPDATE agency_sites SET data=? WHERE site=?", (json.dumps(project), site)
+        )
     return project
 
 
@@ -172,11 +182,14 @@ def geo_observe(
     with transaction() as db:
         project = profile(db, site_url)
         for item in observations:
+            model = (item.model or "").casefold()
+            if model in {"версия не указана", "неизвестно", "unknown", "n/a"}:
+                model = ""
             key = (
                 project["site_url"],
                 item.day,
                 item.provider.casefold(),
-                item.model.casefold(),
+                model,
                 item.prompt,
             )
             values = _extract(project, item)
@@ -202,7 +215,7 @@ def records(db, site_url, first, last):
         {
             "day": day,
             "provider": provider,
-            "model": model,
+            "model": model or None,
             "prompt": prompt,
             **json.loads(data),
         }

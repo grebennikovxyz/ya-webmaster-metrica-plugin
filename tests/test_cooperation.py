@@ -114,6 +114,13 @@ def test_draft_only_and_deletion(monkeypatch):
             brief(*args)
 
 
+def test_similar_idn_cannot_use_another_grant(monkeypatch):
+    geo.agency_project("https://fass.example", "A", "Москва", ["Книги"])
+    grant(monkeypatch, "https://fass.example", B)
+    with pytest.raises(ValueError):
+        brief("https://faß.example", B)
+
+
 def test_owner_can_decline_and_pipe_cannot_approve(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: "нет")
     grant(monkeypatch)

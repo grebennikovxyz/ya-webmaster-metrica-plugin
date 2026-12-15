@@ -185,12 +185,19 @@ def pages(
         shares = [
             s["sample_share"] for s in samples if s.get("sample_share") is not None
         ]
+        sampled = None
+        if any(s.get("sampled") is True for s in samples) or any(
+            share < 1 for share in shares
+        ):
+            sampled = True
+        elif all(s.get("sampled") is False for s in samples):
+            sampled = False
+        lags = [s["data_lag"] for s in samples if s.get("data_lag") is not None]
         return result, {
             "period": {"start": start_date, "end": end_date},
             "missing_webmaster_dates": missing,
-            "sampled": any(s.get("sampled") for s in samples)
-            if all("sampled" in s for s in samples)
-            else None,
+            "sampled": sampled,
+            "data_lag": max(lags, default=None),
             "sample_share": min(shares, default=None),
         }
 

@@ -66,6 +66,17 @@ def sources(monkeypatch):
     return wm, met
 
 
+@pytest.mark.parametrize(
+    "flag,share,expected", [(None, 1, None), (False, 0.7, True), (False, 1, False)]
+)
+def test_sampling_and_lag_are_conservative(sources, flag, share, expected):
+    _, met = sources
+    met.return_value.update(sampled=flag, sample_share=share, data_lag=3600)
+    data = server.seo_pages(SITE, 1, START, END)
+    assert data["sampled"] is expected
+    assert data["data_lag"] == 3600
+
+
 def test_weighted_position_and_goal_visits(sources):
     wm, met = sources
     data = server.seo_pages(SITE, 1, START, END, goal_ids=[12], device="mobile")
