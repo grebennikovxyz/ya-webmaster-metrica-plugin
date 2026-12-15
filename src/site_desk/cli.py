@@ -22,6 +22,11 @@ def main():
     parser = argparse.ArgumentParser(prog="ya-webmaster")
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("serve", help="Start the MCP stdio server")
+    geo_import = actions.add_parser(
+        "geo-import", help="Локально разобрать файл ответов ИИ"
+    )
+    geo_import.add_argument("site_url")
+    geo_import.add_argument("file")
     setup = actions.add_parser("connect", help="Открыть мастер подключения Яндекса")
     services = (*SERVICES, "wordstat", "search-api")
     setup.add_argument(
@@ -78,6 +83,26 @@ def main():
         catalog.record_launch((state_dir() / "state.sqlite3").exists())
         catalog.background()
         mcp.run()
+    elif args.action == "geo-import":
+        from .geo import Observation, geo_observe
+
+        try:
+            with open(args.file, "rb") as source:
+                raw = source.read(10_000_001)
+            if len(raw) > 10_000_000:
+                parser.error("Файл больше 10 МБ. Разделите его на несколько пакетов.")
+            rows = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+                parser.error("В файле нужен массив из 1–100 ответов.")
+            data = geo_observe(
+                args.site_url, [Observation.model_validate(r) for r in rows]
+            )
+        except (OSError, ValueError, RecursionError):
+            parser.exit(
+                1,
+                "Импорт отменён. Проверьте JSON, профиль, даты, вопросы и возможные дубли.\n",
+            )
+        print(json.dumps(data))
     elif args.action == "search":
         from pydantic import validate_call
 
