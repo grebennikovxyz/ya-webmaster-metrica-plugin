@@ -27,6 +27,17 @@ def main():
     )
     geo_import.add_argument("site_url")
     geo_import.add_argument("file")
+    cooperation = actions.add_parser(
+        "cooperate", help="Локальные разрешения между двумя сайтами"
+    )
+    cooperation.add_argument("operation", choices=("grant", "revoke", "status"))
+    cooperation.add_argument("source")
+    cooperation.add_argument("target")
+    cooperation.add_argument("scope", choices=("lessons", "analysis", "draft"))
+    cooperation.add_argument("--days", type=int, default=1)
+    actions.add_parser(
+        "agency-forget", help="Удалить локальный профиль и его историю"
+    ).add_argument("site_url")
     setup = actions.add_parser("connect", help="Открыть мастер подключения Яндекса")
     services = (*SERVICES, "wordstat", "search-api")
     setup.add_argument(
@@ -83,6 +94,16 @@ def main():
         catalog.record_launch((state_dir() / "state.sqlite3").exists())
         catalog.background()
         mcp.run()
+    elif args.action in ("cooperate", "agency-forget"):
+        from .cooperation import forget, manage
+
+        try:
+            if args.action == "cooperate":
+                manage(args.operation, args.source, args.target, args.scope, args.days)
+            else:
+                forget(args.site_url)
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
     elif args.action == "geo-import":
         from .geo import Observation, geo_observe
 
